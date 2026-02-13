@@ -187,6 +187,92 @@ resolve_all_symlinks() {
   fi
 }
 
+# -- DMG metadata helpers -----------------------------------------------------
+fetch_remote_etag() {
+  curl -fsSI -L "$DMG_URL" 2>/dev/null \
+    | grep -i '^etag:' | tail -1 | tr -d '\r' \
+    | sed 's/^[Ee][Tt][Aa][Gg]: *//' || true
+}
+
+save_dmg_meta() {
+  local hash="$1"
+  local etag="${2-}"
+  cat > "$DMG_META" <<EOF
+# codex-desktop-linux DMG metadata
+# generated $(date -Iseconds)
+sha256=$hash
+etag=$etag
+EOF
+  ok "Metadata saved: $DMG_META"
+}
+
+check_for_update() {
+  local local_hash=""
+  local local_etag=""
+  local remote_etag=""
+  local needs_download=0
+
+  # load previous metadata if it exists
+  if [ -f "$DMG_META" ]; then
+    local_hash="$(grep '^sha256=' "$DMG_META" 2>/dev/null | cut -d= -f2)"
+    local_etag="$(grep '^etag='  "$DMG_META" 2>/dev/null | cut -d= -f2)"
+  fi
+
+  # try ETag first (no download required)
+  remote_etag="$(fetch_remote_etag)"
+
+  if [ -n "$remote_etag" ] && [ -n "$local_etag" ]; then
+    if [ "$remote_etag" = "$local_etag" ]; then
+      if [ -f "$DMG_FILE" ]; then
+        ok "DMG is up to date (ETag match)."
+        return 1
+      fi
+      warn "ETag matches metadata but local DMG is missing. Re-downloading."
+      needs_download=1
+    else
+      info "Remote ETag changed."
+      detail "local  : $local_etag"
+      detail "remote : $remote_etag"
+      needs_download=1
+    fi
+  elif [ -f "$DMG_FILE" ] && [ -n "$local_hash" ]; then
+    # no ETag available -- compare SHA-256
+    info "No ETag available. Checking SHA-256 of remote DMG..."
+    local tmp_dmg="$DL_DIR/Codex.dmg.tmp"
+    curl -L --progress-bar -o "$tmp_dmg" "$DMG_URL"
+    local remote_hash
+    remote_hash="$(sha256sum "$tmp_dmg" | cut -d' ' -f1)"
+
+    if [ "$remote_hash" = "$local_hash" ]; then
+      ok "DMG is up to date (SHA-256 match)."
+      rm -f "$tmp_dmg"
+      return 1
+    fi
+
+    info "SHA-256 mismatch -- new version available."
+    detail "local  : $local_hash"
+    detail "remote : $remote_hash"
+    mv -f "$tmp_dmg" "$DMG_FILE"
+    save_dmg_meta "$remote_hash" "$remote_etag"
+    return 0
+  else
+    # no local file or no metadata -- need download
+    needs_download=1
+  fi
+
+  if [ "$needs_download" -eq 1 ]; then
+    info "Downloading new Codex.dmg..."
+    curl -L --progress-bar -o "$DMG_FILE" "$DMG_URL"
+    ok "Download complete."
+  fi
+
+  # compute and save metadata
+  local new_hash
+  new_hash="$(sha256sum "$DMG_FILE" | cut -d' ' -f1)"
+  save_dmg_meta "$new_hash" "$remote_etag"
+  return 0
+}
+
 
 ###############################################################################
 #                              MAIN
@@ -283,26 +369,38 @@ else
   exit 1
 fi
 
-# -- [3/10] download Codex.dmg ------------------------------------------------
-step "[3/10] Download Codex.dmg"
+# base paths (needed before update-check in step 3)
+ROOT_APP_DIR="$HOME/apps/codex-port"
+
+# -- [3/10] download / update check -------------------------------------------
+step "[3/10] Check for Codex.dmg updates"
 
 DL_DIR="$HOME/Downloads/codex-macos"
 mkdir -p "$DL_DIR"
 DMG_FILE="$DL_DIR/Codex.dmg"
+DMG_META="$DL_DIR/Codex.dmg.meta"
+DMG_URL="https://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
 
-if [ ! -f "$DMG_FILE" ]; then
-  info "Downloading Codex.dmg..."
-  curl -L --progress-bar -o "$DMG_FILE" \
-    "https://persistent.oaistatic.com/codex-app-prod/Codex.dmg"
-  ok "Download complete."
+HAD_LOCAL_DMG=0
+if [ -f "$DMG_FILE" ]; then
+  HAD_LOCAL_DMG=1
+fi
+
+if check_for_update; then
+  if [ "$HAD_LOCAL_DMG" -eq 1 ]; then
+    info "New DMG downloaded -- cleaning old extraction artifacts."
+    rm -rf "$ROOT_APP_DIR/dmg_extracted" \
+           "$ROOT_APP_DIR/app_asar" \
+           "$ROOT_APP_DIR/app.asar" \
+           "$ROOT_APP_DIR/app.asar.unpacked"
+  fi
 else
-  ok "Codex.dmg already present -- skipped."
+  info "No DMG update detected -- existing file kept."
 fi
 
 # -- [4/10] extract DMG -------------------------------------------------------
 step "[4/10] Extract DMG and unpack app.asar"
 
-ROOT_APP_DIR="$HOME/apps/codex-port"
 mkdir -p "$ROOT_APP_DIR"
 cd "$ROOT_APP_DIR"
 

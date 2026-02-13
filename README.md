@@ -13,7 +13,7 @@ Based on [New-Codex-App-Manjaro-Arch-Port](https://github.com/fvaha/New-Codex-Ap
 | 0/10   | System check -- detects OS, architecture, available tools |
 | 1/10   | Install system packages via detected package manager |
 | 2/10   | Ensure pnpm, asar, and Electron are available |
-| 3/10   | Download `Codex.dmg` to `~/Downloads/codex-macos` |
+| 3/10   | Check `Codex.dmg` update via ETag/SHA-256, download only when changed |
 | 4/10   | Extract DMG, unpack `app.asar` (with HFS partition fallback) |
 | 5/10   | Recompile native modules (`better-sqlite3`, `node-pty`) for Linux/Electron |
 | 6/10   | Patch JS bundle -- neutralize `isPackaged` guards, inject build metadata |
@@ -115,7 +115,7 @@ Stale workspace paths from a previous session. The app logs the error and contin
 Happens on normal shutdown (EPIPE when the pipe to the CLI process closes). Not an error.
 
 **Can I re-run the script?** --
-Yes. It is idempotent. Downloads are skipped if the file exists; packages are not reinstalled; the app is re-extracted and re-patched.
+Yes. It is idempotent. The DMG is checked via ETag/SHA-256 metadata and re-downloaded only when changed; packages are not reinstalled; the app is re-extracted and re-patched when a new DMG is detected.
 
 ## Uninstall
 
