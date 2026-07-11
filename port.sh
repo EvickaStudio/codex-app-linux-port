@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ###############################################################################
-#  Codex macOS -> Linux -- Universal port script (v3)
+#  Codex macOS -> Linux -- Universal port script (v4)
 #
 #  Fixes applied:
 #    - isPackaged check  -> JS bundle patched
@@ -81,6 +81,16 @@ find_7z_bin() {
     if command -v "$bin" &>/dev/null; then echo "$bin"; return 0; fi
   done
   return 1
+}
+
+# -- check if package-manager install can be skipped --------------------------
+system_tools_available() {
+  local cmd
+  for cmd in node npm python3 git curl gcc g++ make; do
+    command -v "$cmd" &>/dev/null || return 1
+  done
+  find_7z_bin >/dev/null || return 1
+  return 0
 }
 
 # -- install system packages --------------------------------------------------
@@ -281,7 +291,7 @@ check_for_update() {
 echo -e "${BOLD}"
 cat <<'BANNER'
   +-------------------------------------------------------------+
-  |     Codex macOS -> Linux  --  Universal Port Script  v3      |
+  |     Codex macOS -> Linux  --  Universal Port Script  v4      |
   |                                                              |
   |  - patches isPackaged       - symlinks -> real files         |
   |  - repacks as .asar         - works on all distros           |
@@ -325,7 +335,11 @@ fi
 step "[1/10] Install system packages"
 
 PKG_MGR="$(detect_pkg_manager)"
-install_system_packages "$PKG_MGR"
+if system_tools_available; then
+  ok "Required system tools already available."
+else
+  install_system_packages "$PKG_MGR"
+fi
 echo ""
 check_node_version
 
@@ -411,8 +425,12 @@ fi
 ok "Using: $SEVEN_Z"
 
 info "Extracting Codex.dmg..."
-"$SEVEN_Z" x -y -aoa "$DMG_FILE" -o"./dmg_extracted" > /dev/null 2>&1 \
-  || "$SEVEN_Z" x -y "$DMG_FILE" -o"./dmg_extracted"
+if "$SEVEN_Z" x -y -aoa "$DMG_FILE" -o"./dmg_extracted"; then
+  :
+else
+  SEVEN_Z_STATUS=$?
+  warn "7z exited with status ${SEVEN_Z_STATUS}; checking the extracted files."
+fi
 
 APP_ASAR_PATH="$(find ./dmg_extracted -name 'app.asar' -print 2>/dev/null \
   | head -n1 || true)"
@@ -473,32 +491,94 @@ if [ -d "$ROOT_APP_DIR/app_asar/node_modules/node-pty" ]; then
     2>/dev/null || echo '1.0.0')"
 fi
 
-# package.json with allowed build scripts (pnpm 10+)
+# package.json for the isolated native-module build.
 cat > package.json <<PKGJSON
 {
   "name": "codex-native-rebuild",
   "version": "1.0.0",
-  "private": true,
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "better-sqlite3",
-      "node-pty"
-    ]
-  }
+  "private": true
 }
 PKGJSON
 
+# pnpm 11 no longer reads the "pnpm" field in package.json for this setting.
+cat > pnpm-workspace.yaml <<PNPMWORKSPACE
+onlyBuiltDependencies:
+  - better-sqlite3
+  - node-pty
+PNPMWORKSPACE
+
 info "Installing better-sqlite3@${BSQL_VERSION}..."
-pnpm add "better-sqlite3@$BSQL_VERSION"
+"$PNPM_BIN" add --allow-build=better-sqlite3 "better-sqlite3@$BSQL_VERSION"
 
 if [ -n "$NPT_VERSION" ]; then
   info "Installing node-pty@${NPT_VERSION}..."
-  if pnpm add "node-pty@$NPT_VERSION"; then
+  if "$PNPM_BIN" add --allow-build=node-pty "node-pty@$NPT_VERSION"; then
     HAVE_NODE_PTY=1
   else
     warn "node-pty installation failed -- skipping."
   fi
 fi
+
+patch_better_sqlite3_for_electron42() {
+  local bsql_dir="$TMP_BUILD_DIR/node_modules/better-sqlite3"
+  local v8_external="$HOME/.electron-gyp/$ELECTRON_VERSION/include/node/v8-external.h"
+
+  if [ ! -d "$bsql_dir" ] || [ ! -f "$v8_external" ]; then
+    return 0
+  fi
+  if ! grep -q 'Value(ExternalPointerTypeTag tag)' "$v8_external"; then
+    return 0
+  fi
+
+  info "Patching better-sqlite3 for Electron ${ELECTRON_VERSION} V8 headers..."
+  node - "$bsql_dir" <<'BSQLPATCH'
+const fs = require('fs');
+const path = require('path');
+
+const moduleDir = process.argv[2];
+const patches = [
+  {
+    file: 'src/util/macros.cpp',
+    from: 'info.Data().As<v8::External>()->Value()',
+    to: 'info.Data().As<v8::External>()->Value(v8::kExternalPointerTypeTagDefault)',
+  },
+  {
+    file: 'src/better_sqlite3.cpp',
+    from: 'v8::External::New(isolate, addon)',
+    to: 'v8::External::New(isolate, addon, v8::kExternalPointerTypeTagDefault)',
+  },
+];
+
+let changed = 0;
+for (const patch of patches) {
+  const file = path.join(moduleDir, patch.file);
+  if (!fs.existsSync(file)) continue;
+  const original = fs.readFileSync(file, 'utf8');
+  const next = original.replaceAll(patch.from, patch.to);
+  if (next !== original) {
+    fs.writeFileSync(file, next);
+    changed++;
+  }
+}
+
+const helpers = path.join(moduleDir, 'src/util/helpers.cpp');
+if (fs.existsSync(helpers)) {
+  const original = fs.readFileSync(helpers, 'utf8');
+  const next = original.replace(
+    /(InternalizedFromLatin1\(isolate, name\),\s*func,\s*)0,(\s*data\s*\))/m,
+    '$1nullptr,$2',
+  );
+  if (next !== original) {
+    fs.writeFileSync(helpers, next);
+    changed++;
+  }
+}
+
+console.log(`  better-sqlite3 compatibility patch: ${changed} file(s) changed.`);
+BSQLPATCH
+}
+
+patch_better_sqlite3_for_electron42
 
 info "Rebuilding native modules for Electron ${ELECTRON_VERSION}..."
 set +e
@@ -507,7 +587,23 @@ REB_EXIT=$?
 set -e
 
 if [ "$REB_EXIT" -ne 0 ]; then
-  warn "electron-rebuild exited with code ${REB_EXIT}."
+  warn "electron-rebuild exited with code ${REB_EXIT}; retrying after preparing dependency directories."
+  while IFS= read -r -d '' build_dir; do
+    while IFS= read -r -d '' output_dir; do
+      relative_dir="${output_dir#"$build_dir"/}"
+      mkdir -p "$build_dir/Release/.deps/$relative_dir"
+    done < <(find "$build_dir/Release" -type d -print0 2>/dev/null)
+  done < <(find "$TMP_BUILD_DIR/node_modules" -type d -name build -print0 2>/dev/null)
+
+  patch_better_sqlite3_for_electron42
+  set +e
+  "$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"
+  REB_EXIT=$?
+  set -e
+fi
+
+if [ "$REB_EXIT" -ne 0 ]; then
+  warn "electron-rebuild retry exited with code ${REB_EXIT}."
 else
   ok "electron-rebuild complete."
 fi
@@ -779,12 +875,17 @@ ok "Desktop entry: $DESKTOP_DIR/codex.desktop"
 # -- [9/10] install Codex CLI --------------------------------------------------
 step "[9/10] Install Codex CLI globally (@openai/codex)"
 
-"$PNPM_BIN" setup 2>/dev/null || true
 mkdir -p "$PNPM_HOME"
 
-info "Installing @openai/codex globally..."
-"$PNPM_BIN" i -g @openai/codex 2>/dev/null \
-  || warn "@openai/codex could not be installed."
+if PATH="$PNPM_HOME:$PATH" command -v codex &>/dev/null; then
+  ok "Codex CLI already installed."
+else
+  "$PNPM_BIN" setup >/dev/null 2>&1 || true
+
+  info "Installing @openai/codex globally..."
+  "$PNPM_BIN" i -g @openai/codex 2>/dev/null \
+    || warn "@openai/codex could not be installed."
+fi
 
 echo ""
 if PATH="$PNPM_HOME:$PATH" command -v codex &>/dev/null; then
