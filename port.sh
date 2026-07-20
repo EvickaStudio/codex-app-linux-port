@@ -519,14 +519,14 @@ if [ -n "$NPT_VERSION" ]; then
   fi
 fi
 
-patch_better_sqlite3_for_electron42() {
+patch_better_sqlite3_for_electron() {
   local bsql_dir="$TMP_BUILD_DIR/node_modules/better-sqlite3"
   local v8_external="$HOME/.electron-gyp/$ELECTRON_VERSION/include/node/v8-external.h"
 
   if [ ! -d "$bsql_dir" ] || [ ! -f "$v8_external" ]; then
     return 0
   fi
-  if ! grep -q 'Value(ExternalPointerTypeTag tag)' "$v8_external"; then
+  if ! grep -Fq 'Value(ExternalPointerTypeTag tag)' "$v8_external"; then
     return 0
   fi
 
@@ -552,9 +552,14 @@ const patches = [
 let changed = 0;
 for (const patch of patches) {
   const file = path.join(moduleDir, patch.file);
-  if (!fs.existsSync(file)) continue;
+  if (!fs.existsSync(file)) {
+    throw new Error(`Missing better-sqlite3 source file: ${file}`);
+  }
   const original = fs.readFileSync(file, 'utf8');
   const next = original.replaceAll(patch.from, patch.to);
+  if (next === original && !original.includes(patch.to)) {
+    throw new Error(`Could not apply Electron V8 patch to ${file}`);
+  }
   if (next !== original) {
     fs.writeFileSync(file, next);
     changed++;
@@ -568,6 +573,9 @@ if (fs.existsSync(helpers)) {
     /(InternalizedFromLatin1\(isolate, name\),\s*func,\s*)0,(\s*data\s*\))/m,
     '$1nullptr,$2',
   );
+  if (next === original && !original.includes('nullptr,')) {
+    throw new Error(`Could not apply Electron V8 patch to ${helpers}`);
+  }
   if (next !== original) {
     fs.writeFileSync(helpers, next);
     changed++;
@@ -578,7 +586,7 @@ console.log(`  better-sqlite3 compatibility patch: ${changed} file(s) changed.`)
 BSQLPATCH
 }
 
-patch_better_sqlite3_for_electron42
+patch_better_sqlite3_for_electron
 
 info "Rebuilding native modules for Electron ${ELECTRON_VERSION}..."
 set +e
@@ -595,7 +603,7 @@ if [ "$REB_EXIT" -ne 0 ]; then
     done < <(find "$build_dir/Release" -type d -print0 2>/dev/null)
   done < <(find "$TMP_BUILD_DIR/node_modules" -type d -name build -print0 2>/dev/null)
 
-  patch_better_sqlite3_for_electron42
+  patch_better_sqlite3_for_electron
   set +e
   "$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"
   REB_EXIT=$?
