@@ -522,11 +522,15 @@ fi
 patch_better_sqlite3_for_electron() {
   local bsql_dir="$TMP_BUILD_DIR/node_modules/better-sqlite3"
   local v8_external="$HOME/.electron-gyp/$ELECTRON_VERSION/include/node/v8-external.h"
+  local electron_major="${ELECTRON_VERSION%%.*}"
 
-  if [ ! -d "$bsql_dir" ] || [ ! -f "$v8_external" ]; then
+  if [ ! -d "$bsql_dir" ]; then
     return 0
   fi
-  if ! grep -Fq 'Value(ExternalPointerTypeTag tag)' "$v8_external"; then
+  if [ -f "$v8_external" ]; then
+    grep -Fq 'Value(ExternalPointerTypeTag tag)' "$v8_external" || return 0
+  elif ! [[ "$electron_major" =~ ^[0-9]+$ ]] \
+       || [ "$electron_major" -lt 42 ]; then
     return 0
   fi
 
@@ -589,10 +593,11 @@ BSQLPATCH
 patch_better_sqlite3_for_electron
 
 info "Rebuilding native modules for Electron ${ELECTRON_VERSION}..."
-set +e
-"$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"
-REB_EXIT=$?
-set -e
+if "$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"; then
+  REB_EXIT=0
+else
+  REB_EXIT=$?
+fi
 
 if [ "$REB_EXIT" -ne 0 ]; then
   warn "electron-rebuild exited with code ${REB_EXIT}; retrying after preparing dependency directories."
@@ -604,14 +609,16 @@ if [ "$REB_EXIT" -ne 0 ]; then
   done < <(find "$TMP_BUILD_DIR/node_modules" -type d -name build -print0 2>/dev/null)
 
   patch_better_sqlite3_for_electron
-  set +e
-  "$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"
-  REB_EXIT=$?
-  set -e
+  if "$PNPM_BIN" dlx @electron/rebuild -v "$ELECTRON_VERSION"; then
+    REB_EXIT=0
+  else
+    REB_EXIT=$?
+  fi
 fi
 
 if [ "$REB_EXIT" -ne 0 ]; then
-  warn "electron-rebuild retry exited with code ${REB_EXIT}."
+  err "electron-rebuild retry exited with code ${REB_EXIT}."
+  exit "$REB_EXIT"
 else
   ok "electron-rebuild complete."
 fi
